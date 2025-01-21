@@ -32,6 +32,10 @@ esp_err_t app_uvc_get_dev_frame_info(int index, uvc_dev_info_t *dev_info);
 
 esp_err_t app_uvc_get_connect_dev_num(int *num);
 
+uvc_host_frame_t *app_uvc_get_frame_by_index(int index);
+
+esp_err_t app_uvc_return_frame_by_index(int index, uvc_host_frame_t *frame);
+
 esp_err_t app_uvc_init(void);
 
 #ifdef __cplusplus

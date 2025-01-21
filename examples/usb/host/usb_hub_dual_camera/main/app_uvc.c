@@ -12,7 +12,9 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
+#include "freertos/queue.h"
 #include "usb/uvc_host.h"
+#include "app_uvc.h"
 
 #define UVC_CAM_NUM             MAX_CAMERAS
 
@@ -22,7 +24,7 @@
 #define NUMBER_OF_FRAME_BUFFERS 2 // Number of frames from the camera
 #endif
 
-#define UVC_DESC_DWFRAMEINTERVAL_TO_FPS(dwFrameInterval) (((dwFrameInterval) != 0) ? 10000000.0f / ((float)(dwFrameInterval)) : 0)
+#define UVC_DESC_DWFRAMEINTERVAL_TO_FPS(dwFrameInterval) (((dwFrameInterval) != 0) ? 10000000 / ((float)(dwFrameInterval)) : 0)
 
 static const char *TAG = "uvc";
 
@@ -42,9 +44,11 @@ typedef struct {
     uint16_t pid;
     uvc_host_stream_hdl_t stream;
     SemaphoreHandle_t device_disconnected_sem;
+    QueueHandle_t frame_queue;
     bool if_streaming;
     int active_frame_index;                        // Only used for if_streaming is true
     size_t frame_info_num;
+    TaskHandle_t task_hdl;
     uvc_host_frame_info_t frame_info[];
 } uvc_dev_t;
 
@@ -118,14 +122,31 @@ void driver_event_cb(const uvc_host_driver_event_data_t *event, void *user_ctx)
         dev->dev_addr = event->device_connected.dev_addr;
         dev->uvc_stream_index = event->device_connected.uvc_stream_index;
         dev->frame_info_num = event->device_connected.frame_info_num;
-        ESP_LOGI(TAG, "Cam[%d] uvc_stream_index = %d\n", dev->index, dev->uvc_stream_index);
-        uvc_host_get_frame_list(dev->dev_addr, dev->uvc_stream_index, &dev->frame_info, &dev->frame_info_num);
-        for (int i = 0; i < dev->frame_info_num; i++) {
-            ESP_LOGI(TAG, "Cam[%d] %s %d*%d@%.1ffps", dev->index, FORMAT_STR[dev->frame_info[i].format], dev->frame_info[i].h_res, dev->frame_info[i].v_res, UVC_DESC_DWFRAMEINTERVAL_TO_FPS(dev->frame_info[i].default_interval));
-        }
+        ESP_LOGI(TAG, "Cam[%d] uvc_stream_index = %d", dev->index, dev->uvc_stream_index);
 
-        BaseType_t task_created = xTaskCreate(uvc_open_task, "uvc_open_task", 4096, (void *)dev, 5, NULL);
-        assert(task_created == pdPASS);
+        uvc_host_frame_info_t *frame_info = (uvc_host_frame_info_t *)calloc(dev->frame_info_num, sizeof(uvc_host_frame_info_t));
+        assert(frame_info);
+
+        uvc_host_get_frame_list(dev->dev_addr, dev->uvc_stream_index, (uvc_host_frame_info_t (*)[])frame_info, &dev->frame_info_num);
+        int pick_frame_info_num = 0;
+        for (int i = 0; i < dev->frame_info_num; i++) {
+            if (frame_info[i].format == UVC_VS_FORMAT_MJPEG) {
+                dev->frame_info[pick_frame_info_num] = frame_info[i];
+                pick_frame_info_num++;
+                ESP_LOGI(TAG, "Pick Cam[%d] %s %d*%d@%.1ffps", dev->index, FORMAT_STR[frame_info[i].format], frame_info[i].h_res, frame_info[i].v_res, UVC_DESC_DWFRAMEINTERVAL_TO_FPS(frame_info[i].default_interval));
+            } else {
+                ESP_LOGI(TAG, "Drop Cam[%d] %s %d*%d@%.1ffps", dev->index, FORMAT_STR[frame_info[i].format], frame_info[i].h_res, frame_info[i].v_res, UVC_DESC_DWFRAMEINTERVAL_TO_FPS(frame_info[i].default_interval));
+            }
+        }
+        dev->frame_info_num = pick_frame_info_num;
+
+        if (pick_frame_info_num == 0) {
+            ESP_LOGE(TAG, "Not supported FORMAT_MJPEG, destroy cam[%d]", dev->index);
+            free(dev);
+            dev = NULL;
+            break;
+        }
+        free(frame_info);
         break;
     }
     }
@@ -159,7 +180,7 @@ void stream_callback(const uvc_host_stream_event_data_t *event, void *user_ctx)
 bool frame_callback(const uvc_host_frame_t *frame, void *user_ctx)
 {
     uvc_dev_t *dev = (uvc_dev_t *)user_ctx;
-    bool frame_processed = true; // If we return false from this callback, we must return the frame with uvc_host_frame_return(stream, frame);
+    bool frame_processed = false; // If we return false from this callback, we must return the frame with uvc_host_frame_return(stream, frame);
 
     switch (frame->vs_format.format) {
     case UVC_VS_FORMAT_YUY2:
@@ -172,26 +193,27 @@ bool frame_callback(const uvc_host_frame_t *frame, void *user_ctx)
         ESP_LOGI(TAG, "Unsupported format!");
         break;
     }
+    xQueueSendFromISR(dev->frame_queue, &frame, NULL);
+
     return frame_processed;
 }
 
-static bool uvc_open_start(uvc_dev_t *dev, int frame_index)
+static esp_err_t uvc_open(uvc_dev_t *dev, int frame_index)
 {
-    assert(frame_index < dev->frame_info_num);
     const uvc_host_stream_config_t stream_config = {
         .event_cb = stream_callback,
         .frame_cb = frame_callback,
-        .user_ctx = arg,
+        .user_ctx = dev,
         .usb = {
             .dev_addr = dev->dev_addr,
             .vid = 0,
             .pid = 0,
-            .uvc_stream_index = 0,
+            .uvc_stream_index = dev->uvc_stream_index,
         },
         .vs_format = {
             .h_res = dev->frame_info[frame_index].h_res,
             .v_res = dev->frame_info[frame_index].v_res,
-            .fps = dev->frame_info[frame_index].default_interval,
+            .fps = UVC_DESC_DWFRAMEINTERVAL_TO_FPS(dev->frame_info[frame_index].default_interval),
             .format = dev->frame_info[frame_index].format,
         },
         .advanced = {
@@ -212,17 +234,23 @@ static bool uvc_open_start(uvc_dev_t *dev, int frame_index)
     esp_err_t err = uvc_host_stream_open(&stream_config, pdMS_TO_TICKS(5000), &dev->stream);
     if (ESP_OK != err) {
         ESP_LOGI(TAG, "Failed to open UVC[%d]", dev->index);
-        return false;
+        return ESP_FAIL;
     }
+    dev->active_frame_index = frame_index;
+    return ESP_OK;
+}
+
+static bool uvc_open_start(uvc_dev_t *dev, int frame_index)
+{
+    ESP_ERROR_CHECK(uvc_open(dev, frame_index));
     ESP_ERROR_CHECK(uvc_host_stream_start(dev->stream));
     dev->if_streaming = true;
-    dev->active_frame_index = frame_index;
     return true;
 }
 
 static bool uvc_stop_close(uvc_dev_t *dev)
 {
-    ESP_ERROR_CHECK(uvc_host_stream_stop(uvc_dev[index]->stream));
+    ESP_ERROR_CHECK(uvc_host_stream_stop(dev->stream));
     // Clean up
     uvc_host_stream_close(dev->stream);
     dev->if_streaming = false;
@@ -235,10 +263,13 @@ static void uvc_open_task(void *arg)
     uvc_dev_t *dev = (uvc_dev_t *)arg;
     dev->device_disconnected_sem = xSemaphoreCreateBinary();
     assert(dev->device_disconnected_sem);
+    dev->frame_queue = xQueueCreate(NUMBER_OF_FRAME_BUFFERS, sizeof(uvc_host_frame_t *));
+
     xSemaphoreTake(dev->device_disconnected_sem, portMAX_DELAY);
     // Clean up
     uvc_host_stream_close(dev->stream);
     int index = dev->index;
+    vQueueDelete(dev->frame_queue);
     free(dev);
     uvc_dev[index] = NULL;
     vTaskDelete(NULL);
@@ -272,6 +303,11 @@ esp_err_t app_uvc_control_dev_by_index(int index, bool if_open, int resolution_i
     }
 
     if (if_open) {
+        if (!uvc_dev[index]->task_hdl) {
+            BaseType_t task_created = xTaskCreate(uvc_open_task, "uvc_open_task", 4096, (void *)uvc_dev[index], 5, &uvc_dev[index]->task_hdl);
+            assert(task_created == pdPASS);
+        }
+
         uvc_open_start(uvc_dev[index], resolution_index);
     } else {
         uvc_stop_close(uvc_dev[index]);
@@ -292,8 +328,8 @@ esp_err_t app_uvc_get_dev_frame_info(int index, uvc_dev_info_t *dev_info)
     assert(dev_info->resolution_count <= MAX_RESOLUTION);
 
     for (int i = 0; i < uvc_dev[index]->frame_info_num; i++) {
-        dev_info->resolution[frame_info_num].width = uvc_dev[index]->frame_info[i].width;
-        dev_info->resolution[frame_info_num].height = uvc_dev[index]->frame_info[i].height;
+        dev_info->resolution[i].width = uvc_dev[index]->frame_info[i].h_res;
+        dev_info->resolution[i].height = uvc_dev[index]->frame_info[i].v_res;
     }
 
     return ESP_OK;
@@ -304,4 +340,30 @@ esp_err_t app_uvc_get_connect_dev_num(int *num)
     ESP_RETURN_ON_FALSE(num != NULL, ESP_ERR_INVALID_ARG, TAG, "Invalid pointer");
     *num = uvc_dev_num;
     return ESP_OK;
+}
+
+uvc_host_frame_t *app_uvc_get_frame_by_index(int index)
+{
+    ESP_RETURN_ON_FALSE(index < UVC_CAM_NUM, NULL, TAG, "Invalid index");
+    ESP_RETURN_ON_FALSE(uvc_dev[index] != NULL, NULL, TAG, "UVC[%d] is not initialized", index);
+
+    uvc_host_frame_t *frame = NULL;
+
+    if (xQueueReceive(uvc_dev[index]->frame_queue, &frame, pdMS_TO_TICKS(1000)) == pdTRUE) {
+        return frame;
+    } else {
+        return NULL;
+    }
+}
+
+esp_err_t app_uvc_return_frame_by_index(int index, uvc_host_frame_t *frame)
+{
+    ESP_RETURN_ON_FALSE(index < UVC_CAM_NUM, ESP_ERR_INVALID_ARG, TAG, "Invalid index");
+    ESP_RETURN_ON_FALSE(uvc_dev[index] != NULL, ESP_ERR_INVALID_STATE, TAG, "UVC[%d] is not initialized", index);
+
+    if (frame == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    return uvc_host_frame_return(uvc_dev[index]->stream, frame);
 }
