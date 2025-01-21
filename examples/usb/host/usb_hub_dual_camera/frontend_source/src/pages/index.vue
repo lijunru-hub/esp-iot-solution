@@ -1,5 +1,4 @@
 <template>
-  <!-- <HelloWorld /> -->
   <v-container max-width="600">
     <v-card
       v-for="(item, index) of cameraActivedListClient"
@@ -24,12 +23,12 @@
         </div>
       </div>
       <v-img 
-        v-if="item.status === 'open'"
-        :src="item.src || undefined" 
+        v-if="(item.status === 'open' || item.status === 'pending') && (!(item.resolution.format) || (['MJPEG', 'JPEG'].includes(item.resolution.format)))"
+        :src="item.src?.href || undefined" 
         :aspect-ratio="item.resolution.width / item.resolution.height"
         cover
       >
-        <template #placeholder>
+        <template #error>
           <div class="d-flex align-center justify-center fill-height">
             <v-progress-circular
               color="grey-lighten-4"
@@ -44,7 +43,7 @@
             Camera #{{ item.id }}
           </div>
           <div style="font-size: smaller; opacity: 70%;">
-            {{ item.resolution.width }} x {{ item.resolution.height }}
+            {{ item.resolution.format ? `[${item.resolution.format}] ` : '' }}{{ item.resolution.width }} x {{ item.resolution.height }} 
           </div>
         </div>
         <v-btn
@@ -78,7 +77,7 @@
           label="Select its resolution"
           density="comfortable"
           variant="outlined"
-          :item-props="item => ({title: `${item.width} x ${item.height}`})"
+          :item-props="item => ({title: `[${item.format ?? 'Unknown'}] ${item.width} x ${item.height}`})"
           return-object
         />
         <v-btn 
@@ -112,7 +111,7 @@
   import { ref } from 'vue';
 
   import type { Resolution, Camera, CameraActived } from '@/utils'
-  import { CameraActivedClient } from '@/utils'
+  import { CameraActivedClient, WebBase } from '@/utils'
 
   let updateInterval: ReturnType<typeof setInterval> | null = null
   const webRequestErr = ref<boolean>(false)
@@ -124,19 +123,33 @@
   const formInputCamera = ref<Camera|null>(null)
   const formInputRes = ref<Resolution|null>(null)
 
+  const webBase = new WebBase(new URL(location.href))
+
   const stopACam = async (cam: CameraActivedClient) => {
-    const stopResult = await cam.stop()
+    cam.stop()
+    
+    if (cam.src) {
+      const port = cam.src.port === '' ? (cam.src.protocol === 'https:' ? 443 : 80) : cam.src.port
+      webBase.releasePort(port)
+    }
     const index = cameraActivedListClient.value.findIndex(item => item.id === cam.id)
-    if (index >= 0 && stopResult) cameraActivedListClient.value.splice(index, 1)
+    if (index >= 0) cameraActivedListClient.value.splice(index, 1)
   }
 
   const addCamera = async () => {
+    const newCameraStreamUrl = webBase.getAvailableUrl('/api/stream')
+
+    if (!newCameraStreamUrl) {
+      console.log("Err! No port available!")
+      return
+    }
+
     if (cameraActivedListClient.value.find(item => item.id === formInputCamera.value?.id)) {
     const index = cameraActivedListClient.value.findIndex(item => item.id === formInputCamera.value?.id)
       if (index >= 0) cameraActivedListClient.value.splice(index, 1)
     }
     if (formInputCamera.value && formInputRes.value && formInputCamera.value.resolutions.some(item => item.height ===  formInputRes.value?.height && item.width === formInputRes.value.width)) {
-      const newCamera = new CameraActivedClient(formInputCamera.value.id, formInputRes.value, "open")
+      const newCamera = new CameraActivedClient(formInputCamera.value.id, formInputRes.value, newCameraStreamUrl , "open")
       cameraActivedListClient.value.push(newCamera)
       newCamera.open()
     } else {
@@ -144,10 +157,15 @@
     }
   }
 
-
   const fetchCameraData = async () => {
+    const cameraDataUrl = webBase.getAvailableUrl('/api/cameras', true)
+
+    if (cameraActivedListClient.value.length >= cameraNumLimit.value || !cameraDataUrl) {
+      return
+    }
+
     try {
-      const response = await fetch('/api/cameras')
+      const response = await fetch(cameraDataUrl)
       const rjson = await response.json()
 
       cameraList.value = rjson.cameras || []
@@ -164,14 +182,14 @@
   }
 
   const syncCameraStatus = () => {
-    // biome-ignore lint/complexity/noForEach: <explanation>
+    // biome-ignore lint/complexity/noForEach: use forEach
     cameraActivedListClient.value.forEach(clientCamera => {
 
       const serverCamera = cameraActivedListServer.value.find(item => item.id === clientCamera.id)
       if (serverCamera) {
         clientCamera.status = 'open'
         clientCamera.resolution = serverCamera.resolution
-      } else {
+      } else if(clientCamera.status !== 'pending') {
         clientCamera.status = 'closed'
       }
     })
@@ -182,7 +200,7 @@
     let findSelectCameraId = false
     let findSelectCameraRes = false
 
-    // biome-ignore lint/complexity/noForEach: <explanation>
+    // biome-ignore lint/complexity/noForEach: use forEach
     cameraList.value.forEach(camera => {
       const activeServerCamera = cameraActivedListServer.value.find(item => item.id === camera.id)
       const isClientActive = cameraActivedListClient.value.some(item => item.status === 'open' && item.id === camera.id)

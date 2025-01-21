@@ -1,4 +1,5 @@
 export interface Resolution {
+  format: string;
   width: number;
   height: number;
   index: number;
@@ -7,70 +8,161 @@ export interface Resolution {
 export interface Camera {
   id: string | number;
   resolutions: Resolution[];
-  // src?: string | null;
+  src?: string | null;
 }
 
 export interface CameraActived {
   id: string | number;
   resolution: Resolution;
-  src: string | null;
+  // src: string | null;
+}
+
+export class WebBase {
+  public readonly base_url: URL;
+  public readonly all_ports: Array<number> = [80, 8080];
+  private readonly available_ports: Array<number> = [...this.all_ports];
+
+  constructor (baseUrl: URL) {
+    this.base_url = baseUrl
+  }
+
+  getOneAvailablePort = (ro = true) : number | null => {
+    if (this.available_ports.length === 0) {
+      return null
+    }
+    if (ro) {
+      return this.available_ports[0] || null
+    }
+    return this.available_ports.pop() || null
+  } 
+
+  pop = (): number | null => {
+    return this.getOneAvailablePort(false)
+  }
+
+  getAllAvailablePorts = () : Array<number> => {
+    return [...this.available_ports]
+  }
+
+  getAllAvailablePortsLength = () : number => this.available_ports.length
+
+  // -> false: failed
+  // -> true: success
+  releasePort = (port: number | string) : boolean => {
+    let port_num: number
+    if (typeof port === 'string') {
+      port_num = Number.parseInt(port)
+    } else {
+      port_num = port
+    }
+
+    if (this.all_ports.includes(port_num)) {
+      if (!this.available_ports.includes(port_num)) {
+        this.available_ports.push(port_num)
+      }
+      return true
+    }
+
+    return false
+  }
+
+  getAvailableUrl(path: string, urlport: string | number | null) : URL | null;
+  getAvailableUrl(path: string, ro?: boolean) : URL | null;
+
+  getAvailableUrl(path: string, parma1?: string | number | boolean | null) : URL | null {
+    const url = new URL(this.base_url)
+    url.pathname = `/${path}`.replace(/\/\//g, '/')
+    url.search = ''
+
+    switch (typeof parma1) {
+      case 'undefined':
+      case 'boolean':
+        {
+          const port = this.getOneAvailablePort(Boolean(parma1))
+          if (port === null) return null;
+          url.port = String(port)
+        }
+        break
+      case 'string':
+        if (parma1 !== '') {
+          const port = Number.parseInt(parma1)
+          if (port > 0 && port < 65536) url.port = String(port)
+        }
+        break;
+      case 'number':
+        if (parma1 > 0 && parma1 < 65535) url.port = String(parma1)
+        break;
+      // case 'object':
+      default:
+        break
+    }
+    
+    return url;
+  }
 }
 
 export class CameraActivedClient implements CameraActived {
   public readonly id: string | number;
   public resolution: Resolution;
-  public src: string | null;
-  public status: "open" | "closed" = "open";
+  public src: URL | null = null;
+  public status: "open" | "pending" | "closed" = "pending";
   public err: string | null = null;
 
   constructor(
     id: string | number,
     resolution: Resolution,
-    status?: "open" | "closed"
+    src: URL,
+    status?: "open" | "closed" | "pending",
   ) {
     this.id = id;
     this.resolution = resolution;
-    this.src = `/api/stream/${id}`
-    this.status = status || "open"
+    this.status = status || "pending";
+    this.src = src;
   }
 
   public open = async () => {
-    this.status = "open";
+    this.status = "pending";
+    if (!this.src) {
+      return
+    }
     try {
-      const response = await fetch("/api/active", {
+      const { protocol, host } = this.src
+      // biome-ignore lint/style/useTemplate: <explanation>
+      const reqUrl = protocol + host + '/api/active'
+      const response = await fetch(reqUrl, {
         method: "POST",
         body: JSON.stringify({ id: this.id, resolution: this.resolution }),
       });
 
       const rjson = await response.json();
 
-      if (rjson?.code !== 200) {
+      if (rjson?.code !== 200 && rjson?.err && rjson.err !== "open") {
+        // biome-ignore lint/style/useTemplate: <explanation>
         this.err = "Something Error" + (rjson?.err ? "/n" + rjson?.err : "");
         throw new Error(`Error (${rjson?.code || -1}) ${rjson?.err}`);
       }
+
+      if (
+        this.resolution.format &&
+        !["MJPEG", "JPEG"].includes(this.resolution.format)
+      ) {
+        this.status = "closed"
+        this.err = "Unsupported Stream Encoder Format";
+      }
+
+      if (this.status === "pending") {
+        this.status = "open"
+      }
     } catch (error) {
       this.err = this.err || "Please try again";
-      this.status = 'closed'
+      this.status = "closed";
       console.log(error);
     }
   };
 
   async stop() {
+    this.src = new URL("about:blank");
     this.status = "closed";
-    try {
-      const response = await fetch("/api/stop", {
-        method: "POST",
-        body: JSON.stringify({ id: this.id }),
-      });
-      const rjson = await response.json()
-      if (rjson?.code !== 200) {
-        throw new Error('Error!' + (rjson?.err ? ('/n' + rjson.err) : ''))
-      }
-    } catch (error) {
-      console.log(error);
-      this.err = error instanceof Error ? error.message : String(error)
-      return false
-    }
     return true;
-  };
+  }
 }
