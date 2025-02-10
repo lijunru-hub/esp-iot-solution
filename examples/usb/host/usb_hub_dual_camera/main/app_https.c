@@ -69,13 +69,13 @@ static esp_err_t set_content_type_from_file(httpd_req_t *req, const char *filena
 
 static esp_err_t static_file_handler(httpd_req_t *req)
 {
-    printf("Request: %s\n", req->uri);
+    // printf("Request: %s\n", req->uri);
     const char *uri = req->uri;
-    char filepath[521];
+    char filepath[1024];
 
     if (strcmp(uri, "/") == 0) {
         snprintf(filepath, sizeof(filepath), "%s/index.html", STATIC_PATH);
-        printf("Request: %s\n", filepath);
+        // printf("Request: %s\n", filepath);
     } else {
         snprintf(filepath, sizeof(filepath), "%s%s", STATIC_PATH, uri);
     }
@@ -203,7 +203,7 @@ static esp_err_t post_stop_handler(httpd_req_t *req)
 #define PART_BOUNDARY "123456789000000000000987654321"
 static const char *_STREAM_CONTENT_TYPE = "multipart/x-mixed-replace;boundary=" PART_BOUNDARY;
 static const char *_STREAM_BOUNDARY = "\r\n--" PART_BOUNDARY "\r\n";
-static const char *_STREAM_PART = "Content-Type: image/jpeg\r\nAccess-Control-Allow-Origin: *\r\n\r\nContent-Length: %u\r\n\r\n";
+static const char *_STREAM_PART = "Content-Type: image/jpeg\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: %u\r\n\r\n";
 
 // API: POST /api/stream/*
 static esp_err_t get_stream_handler(httpd_req_t *req)
@@ -258,10 +258,10 @@ static esp_err_t get_stream_handler(httpd_req_t *req)
     return res;
 }
 
-// 注册路由
 static httpd_handle_t start_webserver(void)
 {
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
+    config.stack_size = 1024 * 6;
     /* Use the URI wildcard matching function in order to
      * allow the same handler to respond to multiple different
      * target URIs which match the wildcard scheme */

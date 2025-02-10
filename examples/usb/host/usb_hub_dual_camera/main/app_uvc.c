@@ -19,9 +19,9 @@
 #define UVC_CAM_NUM             MAX_CAMERAS
 
 #if CONFIG_SPIRAM
-#define NUMBER_OF_FRAME_BUFFERS 3 // Number of frames from the camera
+#define NUMBER_OF_FRAME_BUFFERS 6 // Number of frames from the camera
 #else
-#define NUMBER_OF_FRAME_BUFFERS 2 // Number of frames from the camera
+#define NUMBER_OF_FRAME_BUFFERS 3 // Number of frames from the camera
 #endif
 
 #define UVC_DESC_DWFRAMEINTERVAL_TO_FPS(dwFrameInterval) (((dwFrameInterval) != 0) ? 10000000 / ((float)(dwFrameInterval)) : 0)
@@ -187,7 +187,7 @@ bool frame_callback(const uvc_host_frame_t *frame, void *user_ctx)
     case UVC_VS_FORMAT_H264:
     case UVC_VS_FORMAT_H265:
     case UVC_VS_FORMAT_MJPEG:
-        ESP_LOGI(TAG, "Cam[%d] Frame received, size: %d", dev->index, frame->data_len);
+        // ESP_LOGI(TAG, "Cam[%d] Frame received, size: %d", dev->index, frame->data_len);
         break;
     default:
         ESP_LOGI(TAG, "Unsupported format!");
