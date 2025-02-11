@@ -172,44 +172,40 @@ static esp_err_t post_active_handler(httpd_req_t *req)
     return ESP_OK;
 }
 
-// API: POST /api/stop
-static esp_err_t post_stop_handler(httpd_req_t *req)
-{
-    char content[128];
-    int ret = httpd_req_recv(req, content, sizeof(content));
-    if (ret <= 0) {
-        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to read request body");
-        return ESP_FAIL;
-    }
-
-    char id[8];
-    sscanf(content, "{\"id\":\"%7s\"}", id);
-
-    int index = atoi(id);
-    if (index < 0 || index >= camera_system.camera_count) {
-        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Invalid camera ID");
-        return ESP_FAIL;
-    }
-
-    app_uvc_control_dev_by_index(index, false, -1);
-    camera_system.active_camera_count++;
-
-    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
-    httpd_resp_set_type(req, "application/json");
-    httpd_resp_send(req, "{\"code\":200}", HTTPD_RESP_USE_STRLEN);
-    return ESP_OK;
-}
-
 #define PART_BOUNDARY "123456789000000000000987654321"
 static const char *_STREAM_CONTENT_TYPE = "multipart/x-mixed-replace;boundary=" PART_BOUNDARY;
 static const char *_STREAM_BOUNDARY = "\r\n--" PART_BOUNDARY "\r\n";
-static const char *_STREAM_PART = "Content-Type: image/jpeg\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: %u\r\n\r\n";
+static const char *_STREAM_PART = "Content-Type: image/jpeg\r\nAccess-Control-Allow-Origin: *\r\nIndex: %d\r\nContent-Length: %u\r\n\r\n";
 
-// API: POST /api/stream/*
-static esp_err_t get_stream_handler(httpd_req_t *req)
+static esp_err_t transfer_stream_frame(httpd_req_t *req, uvc_host_frame_t *frame, int stream_id)
 {
     esp_err_t res = ESP_OK;
     char *part_buf[128];
+    if (frame == NULL) {
+        ESP_LOGE(TAG, "Camera capture failed");
+        res = ESP_FAIL;
+    }
+
+    if (res == ESP_OK) {
+        res = httpd_resp_send_chunk(req, _STREAM_BOUNDARY, strlen(_STREAM_BOUNDARY));
+    }
+
+    if (res == ESP_OK) {
+        size_t hlen = snprintf((char *)part_buf, 128, _STREAM_PART, stream_id, frame->data_len);
+        res = httpd_resp_send_chunk(req, (const char *)part_buf, hlen);
+    }
+
+    if (res == ESP_OK) {
+        res = httpd_resp_send_chunk(req, (const char *)frame->data, frame->data_len);
+    }
+
+    return res;
+}
+
+// API: POST /api/stream
+static esp_err_t get_stream_handler(httpd_req_t *req)
+{
+    esp_err_t res = ESP_OK;
     const char *uri = req->uri;
     ESP_LOGI(TAG, "Received request for URI: %s", uri);
 
@@ -227,38 +223,29 @@ static esp_err_t get_stream_handler(httpd_req_t *req)
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
 
     while (true) {
-        uvc_host_frame_t *frame = app_uvc_get_frame_by_index(stream_id);
-        if (frame == NULL) {
-            ESP_LOGE(TAG, "Camera capture failed");
-            res = ESP_FAIL;
-        }
-
-        if (res == ESP_OK) {
-            res = httpd_resp_send_chunk(req, _STREAM_BOUNDARY, strlen(_STREAM_BOUNDARY));
-        }
-
-        if (res == ESP_OK) {
-            size_t hlen = snprintf((char *)part_buf, 128, _STREAM_PART, frame->data_len);
-            res = httpd_resp_send_chunk(req, (const char *)part_buf, hlen);
-        }
-
-        if (res == ESP_OK) {
-            res = httpd_resp_send_chunk(req, (const char *)frame->data, frame->data_len);
-        }
-
-        if (frame) {
-            app_uvc_return_frame_by_index(stream_id, frame);
-        }
-
-        if (res != ESP_OK) {
+        // Close the stream if no active camera
+        if (camera_system.cameras[stream_id].info.if_streaming) {
             break;
         }
+
+        uvc_host_frame_t *frame = app_uvc_get_frame_by_index(stream_id);
+        if (frame != NULL) {
+            res = transfer_stream_frame(req, frame, stream_id);
+            app_uvc_return_frame_by_index(stream_id, frame);
+            if (res != ESP_OK) {
+                ESP_LOGE(TAG, "Stream transfer failed");
+                break;
+            }
+        }
     }
+
+    app_uvc_control_dev_by_index(stream_id, false, -1);
+    camera_system.active_camera_count--;
 
     return res;
 }
 
-static httpd_handle_t start_webserver(void)
+static esp_err_t start_webserver(void)
 {
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.stack_size = 1024 * 6;
@@ -266,53 +253,61 @@ static httpd_handle_t start_webserver(void)
      * allow the same handler to respond to multiple different
      * target URIs which match the wildcard scheme */
     config.uri_match_fn = httpd_uri_match_wildcard;
-    httpd_handle_t server = NULL;
 
-    if (httpd_start(&server, &config) == ESP_OK) {
-        httpd_uri_t cameras_get = {
-            .uri = "/api/cameras",
-            .method = HTTP_GET,
-            .handler = get_cameras_handler,
-            .user_ctx = NULL
-        };
-        httpd_register_uri_handler(server, &cameras_get);
+    httpd_uri_t cameras_get = {
+        .uri = "/api/cameras",
+        .method = HTTP_GET,
+        .handler = get_cameras_handler,
+        .user_ctx = NULL
+    };
 
-        httpd_uri_t active_post = {
-            .uri = "/api/active",
-            .method = HTTP_POST,
-            .handler = post_active_handler,
-            .user_ctx = NULL
-        };
-        httpd_register_uri_handler(server, &active_post);
+    httpd_uri_t active_post = {
+        .uri = "/api/active",
+        .method = HTTP_POST,
+        .handler = post_active_handler,
+        .user_ctx = NULL
+    };
 
-        httpd_uri_t stop_post = {
-            .uri = "/api/stop",
-            .method = HTTP_POST,
-            .handler = post_stop_handler,
-            .user_ctx = NULL
-        };
-        httpd_register_uri_handler(server, &stop_post);
+    httpd_uri_t static_handler = {
+        .uri = "*",
+        .method = HTTP_GET,
+        .handler = static_file_handler,
+        .user_ctx = NULL
+    };
 
-        httpd_uri_t stream_get = {
-            .uri = "/api/stream/*",
-            .method = HTTP_GET,
-            .handler = get_stream_handler,
-            .user_ctx = NULL
-        };
-        httpd_register_uri_handler(server, &stream_get);
+    httpd_uri_t stream_get = {
+        .uri = "/api/stream/*",
+        .method = HTTP_GET,
+        .handler = get_stream_handler,
+        .user_ctx = NULL
+    };
 
-        httpd_uri_t static_handler = {
-            .uri = "*",
-            .method = HTTP_GET,
-            .handler = static_file_handler,
-            .user_ctx = NULL
-        };
-        httpd_register_uri_handler(server, &static_handler);
+    httpd_handle_t server_80 = NULL;
 
-        return server;
+    if (httpd_start(&server_80, &config) == ESP_OK) {
+        httpd_register_uri_handler(server_80, &active_post);
+        httpd_register_uri_handler(server_80, &cameras_get);
+        httpd_register_uri_handler(server_80, &stream_get);
+        httpd_register_uri_handler(server_80, &static_handler);
+    } else {
+        goto exit;
     }
 
-    return NULL;
+    config.port = 8080;
+    httpd_handle_t server_8080 = NULL;
+
+    if (httpd_start(&server_8080, &config) == ESP_OK) {
+        httpd_register_uri_handler(server_8080, &active_post);
+        httpd_register_uri_handler(server_8080, &cameras_get);
+        httpd_register_uri_handler(server_8080, &stream_get);
+        httpd_register_uri_handler(server_8080, &static_handler);
+    } else {
+        goto exit;
+    }
+
+    return ESP_OK;
+exit:
+    return ESP_FAIL;
 }
 
 void app_https_init(void)
@@ -325,6 +320,6 @@ void app_https_init(void)
     };
 
     ESP_ERROR_CHECK(esp_vfs_spiffs_register(&conf));
-    update_camera_system();
-    start_webserver();
+    ESP_ERROR_CHECK(update_camera_system());
+    ESP_ERROR_CHECK(start_webserver());
 }

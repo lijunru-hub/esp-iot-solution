@@ -310,6 +310,11 @@ esp_err_t app_uvc_control_dev_by_index(int index, bool if_open, int resolution_i
 
         uvc_open_start(uvc_dev[index], resolution_index);
     } else {
+        uvc_host_frame_t *frame = NULL;
+        while (xQueueReceive(uvc_dev[index]->frame_queue, &frame, 0) == pdTRUE) {
+            uvc_host_frame_return(uvc_dev[index]->);
+            app_uvc_return_frame_by_index(uvc_dev[index]->stream, frame);
+        }
         uvc_stop_close(uvc_dev[index]);
     }
     return ESP_OK;
@@ -349,7 +354,7 @@ uvc_host_frame_t *app_uvc_get_frame_by_index(int index)
 
     uvc_host_frame_t *frame = NULL;
 
-    if (xQueueReceive(uvc_dev[index]->frame_queue, &frame, pdMS_TO_TICKS(1000)) == pdTRUE) {
+    if (xQueueReceive(uvc_dev[index]->frame_queue, &frame, pdMS_TO_TICKS(100)) == pdTRUE) {
         return frame;
     } else {
         return NULL;
