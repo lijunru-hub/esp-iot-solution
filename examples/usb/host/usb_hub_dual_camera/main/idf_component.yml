@@ -16,7 +16,6 @@ dependencies:
   #   public: true
   espressif/usb_host_uvc:
     version: ^2.1.0
-    override_path: ../../../../../../esp-usb/host/class/uvc/usb_host_uvc
   espressif/esp_wifi_remote:
     version: ^0.5.4
     rules:

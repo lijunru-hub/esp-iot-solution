@@ -202,7 +202,7 @@ static esp_err_t transfer_stream_frame(httpd_req_t *req, uvc_host_frame_t *frame
     return res;
 }
 
-// API: POST /api/stream
+// API: POST /api/stream/*
 static esp_err_t get_stream_handler(httpd_req_t *req)
 {
     esp_err_t res = ESP_OK;
@@ -223,11 +223,6 @@ static esp_err_t get_stream_handler(httpd_req_t *req)
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
 
     while (true) {
-        // Close the stream if no active camera
-        if (camera_system.cameras[stream_id].info.if_streaming) {
-            break;
-        }
-
         uvc_host_frame_t *frame = app_uvc_get_frame_by_index(stream_id);
         if (frame != NULL) {
             res = transfer_stream_frame(req, frame, stream_id);
@@ -238,6 +233,7 @@ static esp_err_t get_stream_handler(httpd_req_t *req)
             }
         }
     }
+    printf("error\n");
 
     app_uvc_control_dev_by_index(stream_id, false, -1);
     camera_system.active_camera_count--;
@@ -293,7 +289,8 @@ static esp_err_t start_webserver(void)
         goto exit;
     }
 
-    config.port = 8080;
+    config.server_port = 8080;
+    config.ctrl_port += 1;
     httpd_handle_t server_8080 = NULL;
 
     if (httpd_start(&server_8080, &config) == ESP_OK) {
@@ -320,6 +317,6 @@ void app_https_init(void)
     };
 
     ESP_ERROR_CHECK(esp_vfs_spiffs_register(&conf));
-    ESP_ERROR_CHECK(update_camera_system());
+    update_camera_system();
     ESP_ERROR_CHECK(start_webserver());
 }

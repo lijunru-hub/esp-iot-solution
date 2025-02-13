@@ -312,8 +312,7 @@ esp_err_t app_uvc_control_dev_by_index(int index, bool if_open, int resolution_i
     } else {
         uvc_host_frame_t *frame = NULL;
         while (xQueueReceive(uvc_dev[index]->frame_queue, &frame, 0) == pdTRUE) {
-            uvc_host_frame_return(uvc_dev[index]->);
-            app_uvc_return_frame_by_index(uvc_dev[index]->stream, frame);
+            uvc_host_frame_return(uvc_dev[index]->stream, frame);
         }
         uvc_stop_close(uvc_dev[index]);
     }
