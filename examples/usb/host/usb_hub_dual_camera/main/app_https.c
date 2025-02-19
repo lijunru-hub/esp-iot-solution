@@ -72,24 +72,32 @@ static esp_err_t static_file_handler(httpd_req_t *req)
     // printf("Request: %s\n", req->uri);
     const char *uri = req->uri;
     char filepath[1024];
+    char filepath_gz[1024];
+
+    snprintf(filepath, sizeof(filepath), "/webserver%s", req->uri);
+    snprintf(filepath_gz, sizeof(filepath_gz), "/webserver%s.gz", req->uri);
 
     if (strcmp(uri, "/") == 0) {
         snprintf(filepath, sizeof(filepath), "%s/index.html", STATIC_PATH);
-        // printf("Request: %s\n", filepath);
+        snprintf(filepath_gz, sizeof(filepath_gz), "%s/index.html.gz", STATIC_PATH);
     } else {
         snprintf(filepath, sizeof(filepath), "%s%s", STATIC_PATH, uri);
+        snprintf(filepath_gz, sizeof(filepath_gz), "%s%s.gz", STATIC_PATH, uri);
     }
 
     FILE *file = fopen(filepath, "r");
-    if (!file) {
+    FILE *file_gz = fopen(filepath_gz, "r");
+    
+    if (!file_gz && !file) {
         ESP_LOGE(TAG, "File not found: %s", filepath);
-        snprintf(filepath, sizeof(filepath), "%s/index.html", STATIC_PATH);
-        file = fopen(filepath, "r");
-        if (!file) {
-            ESP_LOGE(TAG, "Index file also not found.");
-            httpd_resp_send_404(req);
-            return ESP_FAIL;
-        }
+        httpd_resp_send_404(req);
+        return ESP_FAIL;
+    }
+
+    if (file_gz) {
+        httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
+        fclose(file);
+        file = file_gz;
     }
 
     set_content_type_from_file(req, filepath);
