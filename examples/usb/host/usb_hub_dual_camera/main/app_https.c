@@ -17,12 +17,10 @@
     (strcasecmp(&filename[strlen(filename) - sizeof(ext) + 1], ext) == 0)
 
 #define STATIC_PATH "/spiffs"
-
 typedef struct {
-    char id[8];
+    char id[9];
     uvc_dev_info_t info;
 } camera_t;
-
 typedef struct {
     camera_t cameras[MAX_CAMERAS];
     int camera_count;
@@ -38,10 +36,11 @@ static void update_camera_system(void)
     camera_system.camera_count = connected_num;
     camera_system.active_camera_count = 0;
     for (int i = 0; i < connected_num; ++i) {
-        app_uvc_get_dev_frame_info(i, &camera_system.cameras[i].info);
-        snprintf(camera_system.cameras[i].id, sizeof(camera_system.cameras[i].id), "%d", i);
-        if (camera_system.cameras[i].info.if_streaming) {
-            camera_system.active_camera_count++;
+        if (app_uvc_get_dev_frame_info(i, &camera_system.cameras[i].info) == ESP_OK) {
+            snprintf(camera_system.cameras[i].id, sizeof(camera_system.cameras[i].id), "%d", camera_system.cameras[i].info.index);
+            if (camera_system.cameras[i].info.if_streaming) {
+                camera_system.active_camera_count++;
+            }
         }
     }
 }
@@ -87,7 +86,7 @@ static esp_err_t static_file_handler(httpd_req_t *req)
 
     FILE *file = fopen(filepath, "r");
     FILE *file_gz = fopen(filepath_gz, "r");
-    
+
     if (!file_gz && !file) {
         ESP_LOGE(TAG, "File not found: %s", filepath);
         httpd_resp_send_404(req);
@@ -230,18 +229,25 @@ static esp_err_t get_stream_handler(httpd_req_t *req)
     httpd_resp_set_type(req, _STREAM_CONTENT_TYPE);
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
 
+    int frame_null_cnt = 0;
     while (true) {
         uvc_host_frame_t *frame = app_uvc_get_frame_by_index(stream_id);
         if (frame != NULL) {
+            frame_null_cnt = 0;
             res = transfer_stream_frame(req, frame, stream_id);
             app_uvc_return_frame_by_index(stream_id, frame);
             if (res != ESP_OK) {
                 ESP_LOGE(TAG, "Stream transfer failed");
                 break;
             }
+        } else {
+            frame_null_cnt++;
+            if (frame_null_cnt > 10) {
+                break;
+            }
         }
     }
-    printf("error\n");
+    ESP_LOGE(TAG, "trans error\n");
 
     app_uvc_control_dev_by_index(stream_id, false, -1);
     camera_system.active_camera_count--;
