@@ -1,6 +1,6 @@
 <template>
   <v-card class="mb-3">
-    <v-img :src="cameraImageSrc" :aspect-ratio="props.resolution.width / props.resolution.height" cover>
+    <v-img :src="cameraImageSrc" :aspect-ratio="props.resolution.width / props.resolution.height" cover :id="`cam-${props.camId}-v-img`" crossorigin="anonymous">
       <template #placeholder>
         <div class="d-flex align-center justify-center fill-height">
           <v-progress-circular color="grey-lighten-4" indeterminate />
@@ -26,16 +26,19 @@
             props.resolution.height }}
         </div>
       </div>
-      <v-btn variant="outlined" @click="quit">
-        Quit
-      </v-btn>
+      <div class="d-flex">
+        <v-btn variant="tonal" @click="captureFrame" :icon="mdiCameraOutline" class="mr-1" /> 
+        <v-btn variant="tonal" @click="quit" :icon="mdiWindowClose" />
+      </div>
     </div>
   </v-card>
+  <canvas ref="canvas" style="display: none;" />
 </template>
 
 <script setup lang="ts">
 
 import { ref, onBeforeMount, onBeforeUnmount } from 'vue'
+import { mdiCameraOutline, mdiWindowClose } from '@mdi/js';
 import type { Resolution } from '@/utils';
 import { useMainStore } from '@/store/mainstore';
 
@@ -50,6 +53,8 @@ const props = defineProps<{
 const cameraStatus = ref<'pending' | 'normal' | 'err'>('pending')
 const cameraImageSrc = ref<string | undefined>(undefined)
 const errMsg = ref<string | null>(null)
+const capturedImage = ref<URL | string | null>(null)
+const canvas = ref<HTMLCanvasElement | null>(null)
 
 const quit = () => {
   cameraImageSrc.value = '/api/404'
@@ -59,6 +64,30 @@ const quit = () => {
     mainStore.clientCameraActivedList = mainStore.clientCameraActivedList.filter(item => String(item.id) !== String(props.camId))
   }, 100)
 }
+
+const captureFrame = () => {
+  if (!cameraImageSrc.value || !canvas.value) return
+  const camElement = document.getElementById(`cam-${props.camId}-v-img`)
+  if (!camElement) return
+  const camImageElement = camElement.querySelector('img');
+  if (!camImageElement) return
+  const ctx = canvas.value.getContext("2d")
+  if (!ctx) return
+
+  canvas.value.width = camImageElement.width
+  canvas.value.height = camImageElement.height
+  ctx.drawImage(camImageElement, 0, 0, canvas.value.width, canvas.value.height)
+  capturedImage.value = canvas.value.toDataURL("image/jpeg")
+  if (!capturedImage.value) return
+
+  const link = document.createElement("a")
+  link.href = capturedImage.value
+  link.download = `capture_${props.camId}_${Date.now()}.jpg`
+  document.body.appendChild(link)
+  link.click()
+  document.body.removeChild(link)
+};
+
 
 onBeforeMount(async () => {
   if (!props.src) {
