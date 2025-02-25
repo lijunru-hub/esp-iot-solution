@@ -27,7 +27,7 @@
         </div>
       </div>
       <div class="d-flex">
-        <v-btn variant="tonal" @click="captureFrame" :icon="mdiCameraOutline" class="mr-1" /> 
+        <v-btn variant="tonal" @click="captureFrame" :icon="mdiCameraOutline" class="mr-1" />
         <v-btn variant="tonal" @click="quit" :icon="mdiWindowClose" />
       </div>
     </div>

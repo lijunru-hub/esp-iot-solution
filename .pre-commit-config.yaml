@@ -93,5 +93,4 @@ repos:
     rev: v2.3.0
     hooks:
     - id: codespell
-      args: [-w, "--ignore-words=codespell-ignore-list", "--skip=*.js"]
-      # args: [-w, "--ignore-words=codespell-ignore-list", --skip="./examples/usb/host/usb_hub_dual_camera/spiffs/assets/*.js"]
+      args: [-w, "--ignore-words=codespell-ignore-list", "--skip=*.js,*.vue,*/pnpm-lock.yaml,*/package-lock.json,*/yarn.lock"]
