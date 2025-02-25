@@ -172,6 +172,8 @@ static esp_err_t post_active_handler(httpd_req_t *req)
     // Open streaming
     app_uvc_control_dev_by_index(id, true, resolution_index);
     camera_system.active_camera_count++;
+    // Wait for camera to start streaming
+    vTaskDelay(1000);
 
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
     httpd_resp_set_type(req, "application/json");

@@ -24,9 +24,11 @@
 #else
 #define NUMBER_OF_FRAME_BUFFERS 3 // Number of frames from the camera
 #endif
-
-#define JPG_COMPRESSION_RATIO  10
-#define UVC_ESTIMATE_JPG_SIZE_B(width, height, bpp)  (((width) * (height) * (bpp) / 8) / JPG_COMPRESSION_RATIO)
+#define JPG_MIN_SIZE 40000
+#define JPG_COMPRESSION_RATIO 5
+#define max(a, b) ((a) > (b) ? (a) : (b))
+#define UVC_ESTIMATE_JPG_SIZE_B(width, height, bpp) \
+    (max(((width) * (height) * (bpp) / 8) / JPG_COMPRESSION_RATIO, JPG_MIN_SIZE))
 #define UVC_DESC_DWFRAMEINTERVAL_TO_FPS(dwFrameInterval) (((dwFrameInterval) != 0) ? 10000000 / ((float)(dwFrameInterval)) : 0)
 
 static const char *TAG = "uvc";
@@ -187,7 +189,7 @@ void stream_callback(const uvc_host_stream_event_data_t *event, void *user_ctx)
         ESP_LOGW(TAG, "Cam[%d] Frame buffer overflow", dev->index);
         break;
     case UVC_HOST_FRAME_BUFFER_UNDERFLOW:
-        ESP_LOGW(TAG, "Cam[%d] Frame buffer underflow", dev->index);
+        ESP_LOGD(TAG, "Cam[%d] Frame buffer underflow", dev->index);
         break;
     default:
         abort();
@@ -248,6 +250,7 @@ static esp_err_t uvc_open(uvc_dev_t *dev, int frame_index)
     };
 
     ESP_LOGI(TAG, "Opening the UVC[%d]...", dev->index);
+    ESP_LOGI(TAG, "frame_size.advanced.frame_size: %d", stream_config.advanced.frame_size);
     esp_err_t err = uvc_host_stream_open(&stream_config, pdMS_TO_TICKS(5000), &dev->stream);
     if (ESP_OK != err) {
         ESP_LOGI(TAG, "Failed to open UVC[%d]", dev->index);
@@ -260,8 +263,6 @@ static bool uvc_stop_close(uvc_dev_t *dev)
 {
     ESP_ERROR_CHECK(uvc_host_stream_stop(dev->stream));
     // Clean up
-    uvc_host_stream_close(dev->stream);
-    dev->if_open = false;
     dev->if_streaming = false;
     dev->active_frame_index = -1;
     return true;
@@ -278,7 +279,7 @@ static bool uvc_open_start(uvc_dev_t *dev, bool if_start, int frame_index)
         dev->if_open = true;
     } else if (dev->active_frame_index != frame_index) {
         // reopen
-        uvc_stop_close(dev);
+        uvc_host_stream_close(dev->stream);
         ESP_ERROR_CHECK(uvc_open(dev, frame_index));
         dev->active_frame_index = frame_index;
     }
