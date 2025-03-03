@@ -40,6 +40,14 @@ static const char *FORMAT_STR[] = {
     "FORMAT_H264",
     "FORMAT_H265",
 };
+
+#define EVENT_OPEN       ((1 << 0))
+#define EVENT_CLOSE      ((1 << 1))
+#define EVENT_DISCONNECT ((1 << 2))
+#define EVENT_START      ((1 << 3))
+#define EVENT_STOP       ((1 << 4))
+
+#define EVENT_ALL          (EVENT_OPEN | EVENT_CLOSE | EVENT_DISCONNECT | EVENT_START | EVENT_STOP)
 typedef struct uvc_dev_s {
     uint8_t index;
     uint16_t dev_addr;
@@ -47,13 +55,13 @@ typedef struct uvc_dev_s {
     uint16_t vid;
     uint16_t pid;
     uvc_host_stream_hdl_t stream;
-    SemaphoreHandle_t device_disconnected_sem;
+    EventGroupHandle_t event_group;
     QueueHandle_t frame_queue;
     bool if_open;
     bool if_streaming;
     int active_frame_index;                        // Only used for if_streaming is true
+    int require_frame_index;
     size_t frame_info_num;
-    TaskHandle_t task_hdl;
     SLIST_ENTRY(uvc_dev_s) list_entry;
     uvc_host_frame_info_t frame_info[];
 } uvc_dev_t;
@@ -64,8 +72,7 @@ typedef struct {
 
 static uvc_dev_obj_t p_uvc_dev_obj = {0};
 
-static void uvc_open_task(void *arg);
-static bool uvc_open_start(uvc_dev_t *dev, bool if_start, int frame_index);
+static esp_err_t uvc_open(uvc_dev_t *dev, int frame_index);
 
 static void usb_lib_task(void *arg)
 {
@@ -100,17 +107,101 @@ static void usb_lib_task(void *arg)
     ESP_LOGI(TAG, "No more clients and devices, uninstall USB Host library");
 
     // Clean up USB Host
-    vTaskDelay(100); // Short delay to allow clients clean-up
+    vTaskDelay(100 / portTICK_PERIOD_MS); // Short delay to allow clients clean-up
     usb_host_uninstall();
     ESP_LOGD(TAG, "USB Host library is uninstalled");
     vTaskDelete(NULL);
 }
 
-static void _uvc_open(void *arg)
+static void uvc_task(void *arg)
 {
-    vTaskDelay(200);
+    // vTaskDelay(200 / portTICK_PERIOD_MS);
     uvc_dev_t *dev = (uvc_dev_t *)arg;
-    uvc_open_start(dev, false, dev->frame_info_num - 1);
+    dev->event_group = xEventGroupCreate();
+    dev->frame_queue = xQueueCreate(NUMBER_OF_FRAME_BUFFERS, sizeof(uvc_host_frame_t *));
+    SLIST_INSERT_HEAD(&p_uvc_dev_obj.uvc_devices_list, dev, list_entry);
+    p_uvc_dev_obj.uvc_dev_num++;
+
+    // first open
+    dev->require_frame_index = dev->frame_info_num - 1;
+    xEventGroupSetBits(dev->event_group, EVENT_OPEN);
+
+    bool exit = false;
+    while (!exit) {
+        EventBits_t uxBits = xEventGroupWaitBits(dev->event_group, EVENT_ALL, pdTRUE, pdFALSE, portMAX_DELAY);
+        if (uxBits & EVENT_OPEN) {
+            if (!dev->if_open) {
+                ESP_LOGI(TAG, "Open the uvc device\n");
+                ESP_ERROR_CHECK(uvc_open(dev, dev->require_frame_index));
+            } else if (dev->active_frame_index != dev->require_frame_index) {
+                // reopen
+                ESP_LOGI(TAG, "Reopen the uvc device\n");
+                uvc_host_frame_t *frame = NULL;
+                while (xQueueReceive(dev->frame_queue, &frame, 0) == pdTRUE) {
+                    uvc_host_frame_return(dev->stream, frame);
+                }
+                uvc_host_stream_close(dev->stream);
+                ESP_ERROR_CHECK(uvc_open(dev, dev->require_frame_index));
+            }
+        }
+
+        if (uxBits & EVENT_START) {
+            if (!dev->if_open) {
+                continue;
+            }
+
+            if (dev->if_streaming) {
+                continue;
+            }
+
+            ESP_LOGI(TAG, "uvc begin to stream");
+            ESP_ERROR_CHECK(uvc_host_stream_start(dev->stream));
+            dev->if_streaming = true;
+        }
+
+        if (uxBits & EVENT_STOP) {
+            if (!dev->if_open) {
+                continue;
+            }
+
+            if (!dev->if_streaming) {
+                continue;
+            }
+
+            ESP_LOGI(TAG, "uvc end to stream");
+            ESP_ERROR_CHECK(uvc_host_stream_stop(dev->stream));
+            dev->if_streaming = false;
+        }
+
+        if (uxBits & EVENT_CLOSE) {
+            if (dev->if_open) {
+                uvc_host_frame_t *frame = NULL;
+                while (xQueueReceive(dev->frame_queue, &frame, 0) == pdTRUE) {
+                    uvc_host_frame_return(dev->stream, frame);
+                }
+                uvc_host_stream_close(dev->stream);
+                dev->if_open = false;
+            }
+        }
+
+        if (uxBits & EVENT_DISCONNECT) {
+            exit = true;
+        }
+    }
+
+    // Clean up
+    uvc_host_frame_t *frame = NULL;
+    while (xQueueReceive(dev->frame_queue, &frame, 0) == pdTRUE) {
+        uvc_host_frame_return(dev->stream, frame);
+    }
+    uvc_host_stream_close(dev->stream);
+    vQueueDelete(dev->frame_queue);
+    SLIST_REMOVE(&p_uvc_dev_obj.uvc_devices_list, dev, uvc_dev_s, list_entry);
+    p_uvc_dev_obj.uvc_dev_num--;
+    free(dev);
+
+    // Create a task to open the device
+    // Open device make Hotplug
     vTaskDelete(NULL);
 }
 
@@ -165,12 +256,7 @@ void driver_event_cb(const uvc_host_driver_event_data_t *event, void *user_ctx)
         break;
     }
 
-    // Create a task to open the device
-    // Open device make Hotplug
-    SLIST_INSERT_HEAD(&p_uvc_dev_obj.uvc_devices_list, dev, list_entry);
-    p_uvc_dev_obj.uvc_dev_num++;
-    dev->active_frame_index = -1;
-    xTaskCreate(_uvc_open, "_uvc_open", 4096, dev, 5, NULL);
+    xTaskCreatePinnedToCore(uvc_task, "uvc_task", 4096, dev, 5, NULL, 1);
 }
 
 void stream_callback(const uvc_host_stream_event_data_t *event, void *user_ctx)
@@ -182,8 +268,7 @@ void stream_callback(const uvc_host_stream_event_data_t *event, void *user_ctx)
         break;
     case UVC_HOST_DEVICE_DISCONNECTED:
         ESP_LOGW(TAG, "Cam[%d] disconnected", dev->index);
-        p_uvc_dev_obj.uvc_dev_num--;
-        xSemaphoreGive(dev->device_disconnected_sem);
+        xEventGroupSetBits(dev->event_group, EVENT_DISCONNECT);
         break;
     case UVC_HOST_FRAME_BUFFER_OVERFLOW:
         ESP_LOGW(TAG, "Cam[%d] Frame buffer overflow", dev->index);
@@ -207,13 +292,13 @@ bool frame_callback(const uvc_host_frame_t *frame, void *user_ctx)
     case UVC_VS_FORMAT_H264:
     case UVC_VS_FORMAT_H265:
     case UVC_VS_FORMAT_MJPEG:
-        // ESP_LOGI(TAG, "Cam[%d] Frame received, size: %d", dev->index, frame->data_len);
+        ESP_LOGI(TAG, "Cam[%d] Frame received, size: %d", dev->index, frame->data_len);
         break;
     default:
         ESP_LOGI(TAG, "Unsupported format!");
         break;
     }
-    xQueueSendFromISR(dev->frame_queue, &frame, NULL);
+    xQueueSend(dev->frame_queue, &frame, 0);
 
     return frame_processed;
 }
@@ -256,68 +341,14 @@ static esp_err_t uvc_open(uvc_dev_t *dev, int frame_index)
         ESP_LOGI(TAG, "Failed to open UVC[%d]", dev->index);
         return ESP_FAIL;
     }
+    dev->active_frame_index = frame_index;
+    dev->if_open = true;
     return ESP_OK;
-}
-
-static bool uvc_stop_close(uvc_dev_t *dev)
-{
-    ESP_ERROR_CHECK(uvc_host_stream_stop(dev->stream));
-    // Clean up
-    dev->if_streaming = false;
-    dev->active_frame_index = -1;
-    return true;
-}
-
-static bool uvc_open_start(uvc_dev_t *dev, bool if_start, int frame_index)
-{
-    if (!dev->task_hdl) {
-        BaseType_t task_created = xTaskCreate(uvc_open_task, "uvc_open_task", 4096, (void *)dev, 5, &dev->task_hdl);
-        assert(task_created == pdPASS);
-    }
-    if (!dev->if_open) {
-        ESP_ERROR_CHECK(uvc_open(dev, frame_index));
-        dev->if_open = true;
-    } else if (dev->active_frame_index != frame_index) {
-        // reopen
-        uvc_host_stream_close(dev->stream);
-        ESP_ERROR_CHECK(uvc_open(dev, frame_index));
-        dev->active_frame_index = frame_index;
-    }
-
-    if (!if_start) {
-        return true;
-    }
-
-    if (!dev->if_streaming) {
-        ESP_ERROR_CHECK(uvc_host_stream_start(dev->stream));
-        dev->if_streaming = true;
-    }
-    return true;
-}
-
-static void uvc_open_task(void *arg)
-{
-    uvc_dev_t *dev = (uvc_dev_t *)arg;
-    dev->device_disconnected_sem = xSemaphoreCreateBinary();
-    assert(dev->device_disconnected_sem);
-    dev->frame_queue = xQueueCreate(NUMBER_OF_FRAME_BUFFERS, sizeof(uvc_host_frame_t *));
-
-    xSemaphoreTake(dev->device_disconnected_sem, portMAX_DELAY);
-    // Clean up
-    uvc_host_frame_t *frame = NULL;
-    while (xQueueReceive(dev->frame_queue, &frame, 0) == pdTRUE) {
-        uvc_host_frame_return(dev->stream, frame);
-    }
-    uvc_host_stream_close(dev->stream);
-    vQueueDelete(dev->frame_queue);
-    SLIST_REMOVE(&p_uvc_dev_obj.uvc_devices_list, dev, uvc_dev_s, list_entry);
-    free(dev);
-    vTaskDelete(NULL);
 }
 
 esp_err_t app_uvc_init(void)
 {
-    BaseType_t task_created = xTaskCreate(usb_lib_task, "usb_lib", 4096, xTaskGetCurrentTaskHandle(), 5, NULL);
+    BaseType_t task_created = xTaskCreatePinnedToCore(usb_lib_task, "usb_lib", 4096, xTaskGetCurrentTaskHandle(), 15, NULL, 1);
     assert(task_created == pdPASS);
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
 
@@ -325,7 +356,7 @@ esp_err_t app_uvc_init(void)
     const uvc_host_driver_config_t default_driver_config = {
         .driver_task_stack_size = 5 * 1024,
         .driver_task_priority = 5,
-        .xCoreID = tskNO_AFFINITY,
+        .xCoreID = 1,
         .create_background_task = true,
         .event_cb = driver_event_cb,
     };
@@ -340,6 +371,7 @@ esp_err_t app_uvc_control_dev_by_index(int index, bool if_open, int resolution_i
     uvc_dev_t *dev;
     SLIST_FOREACH(dev, &p_uvc_dev_obj.uvc_devices_list, list_entry) {
         if (dev->index == index) {
+            ESP_LOGI(TAG, "find uvc device");
             goto find_dev;
         }
     }
@@ -347,19 +379,15 @@ esp_err_t app_uvc_control_dev_by_index(int index, bool if_open, int resolution_i
     return ESP_ERR_NOT_FOUND;
 
 find_dev:
-    if (dev->if_streaming == if_open) {
-        return ESP_OK;
+    if (if_open) {
+        dev->require_frame_index = resolution_index;
+        xEventGroupSetBits(dev->event_group, EVENT_OPEN);
+        xEventGroupSetBits(dev->event_group, EVENT_START);
+    } else {
+        xEventGroupSetBits(dev->event_group, EVENT_STOP);
+        xEventGroupSetBits(dev->event_group, EVENT_CLOSE);
     }
 
-    if (if_open) {
-        uvc_open_start(dev, true, resolution_index);
-    } else {
-        uvc_host_frame_t *frame = NULL;
-        while (xQueueReceive(dev->frame_queue, &frame, 0) == pdTRUE) {
-            uvc_host_frame_return(dev->stream, frame);
-        }
-        uvc_stop_close(dev);
-    }
     return ESP_OK;
 }
 
