@@ -41,13 +41,11 @@ static const char *FORMAT_STR[] = {
     "FORMAT_H265",
 };
 
-#define EVENT_OPEN       ((1 << 0))
-#define EVENT_CLOSE      ((1 << 1))
 #define EVENT_DISCONNECT ((1 << 2))
 #define EVENT_START      ((1 << 3))
 #define EVENT_STOP       ((1 << 4))
 
-#define EVENT_ALL          (EVENT_OPEN | EVENT_CLOSE | EVENT_DISCONNECT | EVENT_START | EVENT_STOP)
+#define EVENT_ALL          (EVENT_DISCONNECT | EVENT_START | EVENT_STOP)
 typedef struct uvc_dev_s {
     uint8_t index;
     uint16_t dev_addr;
@@ -57,7 +55,6 @@ typedef struct uvc_dev_s {
     uvc_host_stream_hdl_t stream;
     EventGroupHandle_t event_group;
     QueueHandle_t frame_queue;
-    bool if_open;
     bool if_streaming;
     int active_frame_index;                        // Only used for if_streaming is true
     int require_frame_index;
@@ -65,6 +62,7 @@ typedef struct uvc_dev_s {
     SLIST_ENTRY(uvc_dev_s) list_entry;
     uvc_host_frame_info_t frame_info[];
 } uvc_dev_t;
+
 typedef struct {
     int uvc_dev_num;
     SLIST_HEAD(list_dev, uvc_dev_s) uvc_devices_list;
@@ -118,70 +116,48 @@ static void uvc_task(void *arg)
     // vTaskDelay(200 / portTICK_PERIOD_MS);
     uvc_dev_t *dev = (uvc_dev_t *)arg;
     dev->event_group = xEventGroupCreate();
-    dev->frame_queue = xQueueCreate(NUMBER_OF_FRAME_BUFFERS, sizeof(uvc_host_frame_t *));
+    dev->frame_queue = xQueueCreate(2, sizeof(uvc_host_frame_t *));
     SLIST_INSERT_HEAD(&p_uvc_dev_obj.uvc_devices_list, dev, list_entry);
     p_uvc_dev_obj.uvc_dev_num++;
 
     // first open
-    dev->require_frame_index = dev->frame_info_num - 1;
-    xEventGroupSetBits(dev->event_group, EVENT_OPEN);
+    dev->require_frame_index = 0;
+    ESP_LOGI(TAG, "Open the uvc device\n");
+    ESP_ERROR_CHECK(uvc_open(dev, dev->require_frame_index));
 
     bool exit = false;
     while (!exit) {
         EventBits_t uxBits = xEventGroupWaitBits(dev->event_group, EVENT_ALL, pdTRUE, pdFALSE, portMAX_DELAY);
-        if (uxBits & EVENT_OPEN) {
-            if (!dev->if_open) {
-                ESP_LOGI(TAG, "Open the uvc device\n");
-                ESP_ERROR_CHECK(uvc_open(dev, dev->require_frame_index));
-            } else if (dev->active_frame_index != dev->require_frame_index) {
-                // reopen
-                ESP_LOGI(TAG, "Reopen the uvc device\n");
-                uvc_host_frame_t *frame = NULL;
-                while (xQueueReceive(dev->frame_queue, &frame, 0) == pdTRUE) {
-                    uvc_host_frame_return(dev->stream, frame);
-                }
-                uvc_host_stream_close(dev->stream);
-                ESP_ERROR_CHECK(uvc_open(dev, dev->require_frame_index));
-            }
-        }
 
         if (uxBits & EVENT_START) {
-            if (!dev->if_open) {
-                continue;
-            }
-
             if (dev->if_streaming) {
                 continue;
             }
 
+            uvc_host_stream_format_t vs_format = {
+                .h_res = dev->frame_info[dev->require_frame_index].h_res,
+                .v_res = dev->frame_info[dev->require_frame_index].v_res,
+                .fps = UVC_DESC_DWFRAMEINTERVAL_TO_FPS(dev->frame_info[dev->require_frame_index].default_interval),
+                .format = dev->frame_info[dev->require_frame_index].format
+            };
+            ESP_ERROR_CHECK(uvc_host_stream_format_select(dev->stream, &vs_format));
             ESP_LOGI(TAG, "uvc begin to stream");
             ESP_ERROR_CHECK(uvc_host_stream_start(dev->stream));
             dev->if_streaming = true;
         }
 
         if (uxBits & EVENT_STOP) {
-            if (!dev->if_open) {
-                continue;
-            }
-
             if (!dev->if_streaming) {
                 continue;
             }
 
             ESP_LOGI(TAG, "uvc end to stream");
             ESP_ERROR_CHECK(uvc_host_stream_stop(dev->stream));
-            dev->if_streaming = false;
-        }
-
-        if (uxBits & EVENT_CLOSE) {
-            if (dev->if_open) {
-                uvc_host_frame_t *frame = NULL;
-                while (xQueueReceive(dev->frame_queue, &frame, 0) == pdTRUE) {
-                    uvc_host_frame_return(dev->stream, frame);
-                }
-                uvc_host_stream_close(dev->stream);
-                dev->if_open = false;
+            uvc_host_frame_t *frame = NULL;
+            while (xQueueReceive(dev->frame_queue, &frame, 0) == pdTRUE) {
+                uvc_host_frame_return(dev->stream, frame);
             }
+            dev->if_streaming = false;
         }
 
         if (uxBits & EVENT_DISCONNECT) {
@@ -285,8 +261,6 @@ void stream_callback(const uvc_host_stream_event_data_t *event, void *user_ctx)
 bool frame_callback(const uvc_host_frame_t *frame, void *user_ctx)
 {
     uvc_dev_t *dev = (uvc_dev_t *)user_ctx;
-    bool frame_processed = false; // If we return false from this callback, we must return the frame with uvc_host_frame_return(stream, frame);
-
     switch (frame->vs_format.format) {
     case UVC_VS_FORMAT_YUY2:
     case UVC_VS_FORMAT_H264:
@@ -298,9 +272,13 @@ bool frame_callback(const uvc_host_frame_t *frame, void *user_ctx)
         ESP_LOGI(TAG, "Unsupported format!");
         break;
     }
-    xQueueSend(dev->frame_queue, &frame, 0);
+    if (xQueueSend(dev->frame_queue, &frame, 0) != pdPASS) {
+        // drop frame
+        return true;
+    }
 
-    return frame_processed;
+    // If we return false from this callback, we must return the frame with uvc_host_frame_return(stream, frame);
+    return false;
 }
 
 static esp_err_t uvc_open(uvc_dev_t *dev, int frame_index)
@@ -342,7 +320,6 @@ static esp_err_t uvc_open(uvc_dev_t *dev, int frame_index)
         return ESP_FAIL;
     }
     dev->active_frame_index = frame_index;
-    dev->if_open = true;
     return ESP_OK;
 }
 
@@ -381,11 +358,9 @@ esp_err_t app_uvc_control_dev_by_index(int index, bool if_open, int resolution_i
 find_dev:
     if (if_open) {
         dev->require_frame_index = resolution_index;
-        xEventGroupSetBits(dev->event_group, EVENT_OPEN);
         xEventGroupSetBits(dev->event_group, EVENT_START);
     } else {
         xEventGroupSetBits(dev->event_group, EVENT_STOP);
-        xEventGroupSetBits(dev->event_group, EVENT_CLOSE);
     }
 
     return ESP_OK;

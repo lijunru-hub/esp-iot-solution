@@ -180,17 +180,8 @@ static esp_err_t post_active_handler(httpd_req_t *req)
     printf("id: %d, resolution_index %d\n", id, resolution_index);
     app_uvc_control_dev_by_index(id, true, resolution_index);
     camera_system.active_camera_count++;
-    vTaskDelay(200 / portTICK_PERIOD_MS);
     // Wait for camera to start streaming
-
-    // while (1) {
-    //     uvc_host_frame_t *frame = app_uvc_get_frame_by_index(id);
-    //     if (frame) {
-    //         app_uvc_return_frame_by_index(id, frame);
-    //         break;
-    //     }
-    //     vTaskDelay(200 / portTICK_PERIOD_MS);
-    // }
+    vTaskDelay(200 / portTICK_PERIOD_MS);
 
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
     httpd_resp_set_type(req, "application/json");
@@ -287,6 +278,7 @@ static esp_err_t start_webserver(void)
 {
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.stack_size = 1024 * 6;
+    config.task_priority = 10;
     /* Use the URI wildcard matching function in order to
      * allow the same handler to respond to multiple different
      * target URIs which match the wildcard scheme */
@@ -329,6 +321,7 @@ static esp_err_t start_webserver(void)
 
     httpd_handle_t server_80 = NULL;
 
+    config.core_id = 0;
     if (httpd_start(&server_80, &config) == ESP_OK) {
         httpd_register_uri_handler(server_80, &active_post);
         httpd_register_uri_handler(server_80, &cameras_get);
@@ -339,6 +332,8 @@ static esp_err_t start_webserver(void)
         goto exit;
     }
 
+    config.task_priority = 10;
+    config.core_id = 1;
     config.server_port = 8080;
     config.ctrl_port += 1;
     httpd_handle_t server_8080 = NULL;

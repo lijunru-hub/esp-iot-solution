@@ -15,7 +15,10 @@ dependencies:
   #   # All dependencies of `main` are public by default.
   #   public: true
   espressif/usb_host_uvc:
-    version: ^2.1.0
+    git: https://github.com/espressif/esp-usb
+    path: host/class/uvc/usb_host_uvc
+    version: "fix/uvc_bulk_start"
+
   espressif/esp_wifi_remote:
     version: ^0.5.4
     rules:
