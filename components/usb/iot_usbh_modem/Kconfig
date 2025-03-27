@@ -33,6 +33,8 @@ menu "IoT USB Host Modem"
             bool "EC20_CE"
         config MODEM_TARGET_EG25_GL
             bool "EC25_GL"
+        config MODEM_TARGET_YM310_X09
+            bool "YM310_X09"
     endchoice
 
     config MODEM_TARGET_NAME
@@ -45,6 +47,7 @@ menu "IoT USB Host Modem"
         default "MC610_EU" if MODEM_TARGET_MC610_EU
         default "EC20_CE" if MODEM_TARGET_EC20_CE
         default "EG25_GL" if MODEM_TARGET_EG25_GL
+        default "YM310_X09" if MODEM_TARGET_YM310_X09
         default "User Defined" if MODEM_TARGET_USER
 
     config MODEM_SUPPORT_SECONDARY_AT_PORT
@@ -66,6 +69,7 @@ menu "IoT USB Host Modem"
             default 0x02 if MODEM_TARGET_EC20_CE
             default 0x03 if MODEM_TARGET_AIR780_E
             default 0x03 if MODEM_TARGET_EG25_GL
+            default 0x03 if MODEM_TARGET_YM310_X09
             default 0x00 if MODEM_TARGET_USER
             help
                 USB CDC interface (eg.0x00) used for send AT/data to device
