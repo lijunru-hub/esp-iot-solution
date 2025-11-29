@@ -1,0 +1,10 @@
+dependencies:
+  espressif/esp_wifi_remote:
+    rules:
+    - if: target in [esp32p4]
+    version: ^0.9.0
+  espressif/iot_eth:
+    version: '*'
+  lijunru-hub/iot_uart_eth:
+    version: '*'
+version: 0.0.1
